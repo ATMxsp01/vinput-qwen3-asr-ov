@@ -22,7 +22,8 @@ you speak plus one `final` result when you release the key.
 
 - Arch Linux (other distributions should work with equivalent packages).
 - Fcitx5 and fcitx5-vinput 2.4.2 or newer.
-- Python 3.10 or newer.
+- `uv` for the installer (`sudo pacman -S --needed uv`). It is only used to
+  download the project-local Python; it is not needed at runtime.
 - OpenVINO 2026.4 or newer (installed into a venv by `install.sh`).
 - The OpenVINO IR model
   [`paloik/Qwen3-ASR-1.7B-int8-ov`](https://huggingface.co/paloik/Qwen3-ASR-1.7B-int8-ov)
@@ -76,7 +77,9 @@ interpreter whose OpenVINO wheel may not enumerate the GPU. Override it with
 What the installer does:
 
 1. Installs the helper scripts into `~/.local/bin`.
-2. Creates `~/.local/share/qwen3-asr-ov/venv` and installs OpenVINO.
+2. Installs a project-local CPython 3.14 with `uv` into
+   `~/.local/share/qwen3-asr-ov/python`, creates
+   `~/.local/share/qwen3-asr-ov/venv` from it, and installs OpenVINO.
 3. Downloads the model (with `--download-model`).
 4. Installs and enables `qwen3-asr-ov.service` as a systemd user unit.
 5. Adds the `qwen3-asr-ov.streaming` command provider to
@@ -87,6 +90,29 @@ The model is stored at:
 ```
 ~/.local/share/qwen3-asr/Qwen3-ASR-1.7B-int8-ov
 ```
+
+## Project-local Python runtime
+
+The venv is based on a standalone CPython installed under
+`~/.local/share/qwen3-asr-ov/python`, not on `/usr/bin/python3` or conda. The
+`pyvenv.cfg` inside the venv points at that interpreter, and the installed
+`qwen3-asr-ov-server` / `vinput-qwen3asr-provider` scripts are rewritten to use
+the venv interpreter directly. Neither the service nor the vinput helper needs
+the system Python at runtime.
+
+You can therefore remove other Python environments (including conda or an old
+venv) without affecting this service. Do not remove
+`~/.local/share/qwen3-asr-ov/python` while the service is in use.
+
+`uv` is only needed when installing or rebuilding. On Arch, install it with:
+
+```bash
+sudo pacman -S --needed uv
+```
+
+If you prefer to use an existing interpreter instead, pass
+`PYTHON=/path/to/python3` to `install.sh`; in that case the venv follows that
+interpreter's upgrade lifecycle.
 
 ## vinput configuration
 

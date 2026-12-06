@@ -6,6 +6,8 @@ BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 VENV_DIR="${VENV_DIR:-$DATA_HOME/qwen3-asr-ov/venv}"
+PYTHON_DIR="${PYTHON_DIR:-$DATA_HOME/qwen3-asr-ov/python}"
+PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
 MODEL_DIR="${MODEL_DIR:-$DATA_HOME/qwen3-asr/Qwen3-ASR-1.7B-int8-ov}"
 MODEL_REPO="${MODEL_REPO:-paloik/Qwen3-ASR-1.7B-int8-ov}"
 VINPUT_CONFIG="${VINPUT_CONFIG:-$HOME/.config/vinput/config.json}"
@@ -36,7 +38,8 @@ Options:
   -h, --help           Show this help
 
 Environment overrides:
-  BIN_DIR, UNIT_DIR, VENV_DIR, MODEL_DIR, VINPUT_CONFIG, HF_ENDPOINT, PYTHON
+  BIN_DIR, UNIT_DIR, VENV_DIR, PYTHON_DIR, PYTHON_VERSION, MODEL_DIR,
+  VINPUT_CONFIG, HF_ENDPOINT, PYTHON
 EOF
 }
 
@@ -44,15 +47,6 @@ die() {
   echo "error: $*" >&2
   exit 1
 }
-
-if [[ -z "${PYTHON:-}" ]]; then
-  if [[ -x /usr/bin/python3 ]]; then
-    PYTHON=/usr/bin/python3
-  else
-    PYTHON="$(command -v python3 || true)"
-  fi
-fi
-[[ -n "$PYTHON" && -x "$PYTHON" ]] || die "python3 is required"
 
 while (($# > 0)); do
   case "$1" in
@@ -84,6 +78,30 @@ case "$DEVICE" in
   *) die "--device must be gpu or npu" ;;
 esac
 
+if [[ -n "${PYTHON:-}" ]]; then
+  [[ -x "$PYTHON" ]] || die "PYTHON is not executable: $PYTHON"
+else
+  command -v uv >/dev/null ||
+    die "uv is required to install a project-local Python; install uv or set PYTHON=/path/to/python3"
+
+  find_managed_python() {
+    local candidate
+    candidate="$(UV_PYTHON_INSTALL_DIR="$PYTHON_DIR" uv python find --managed-python \
+      "$PYTHON_VERSION" 2>/dev/null || true)"
+    case "$candidate" in
+      "$PYTHON_DIR"/*) printf '%s\n' "$candidate" ;;
+    esac
+  }
+
+  PYTHON="$(find_managed_python)"
+  if [[ -z "$PYTHON" ]]; then
+    echo "Installing standalone Python $PYTHON_VERSION into $PYTHON_DIR"
+    UV_PYTHON_INSTALL_DIR="$PYTHON_DIR" uv python install --no-bin "$PYTHON_VERSION"
+    PYTHON="$(find_managed_python)"
+  fi
+  [[ -n "$PYTHON" ]] || die "failed to install a standalone Python in $PYTHON_DIR"
+fi
+
 "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' ||
   die "Python 3.10 or newer is required"
 echo "Using $("$PYTHON" --version 2>&1) at $PYTHON"
@@ -103,10 +121,10 @@ else
 fi
 
 if [[ -x "$VENV_DIR/bin/python" ]]; then
-  VENV_VERSION="$("$VENV_DIR/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-  WANT_VERSION="$("$PYTHON" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-  if [[ "$VENV_VERSION" != "$WANT_VERSION" ]]; then
-    echo "Recreating venv: Python $VENV_VERSION -> $WANT_VERSION"
+  VENV_BASE="$(sed -n 's/^executable = //p' "$VENV_DIR/pyvenv.cfg" 2>/dev/null || true)"
+  WANT_BASE="$(readlink -f "$PYTHON")"
+  if [[ "$VENV_BASE" != "$WANT_BASE" ]]; then
+    echo "Recreating venv: base Python ${VENV_BASE:-unknown} -> $WANT_BASE"
     rm -rf "$VENV_DIR"
   fi
 fi
@@ -115,6 +133,12 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   echo "Creating Python virtual environment at $VENV_DIR"
   "$PYTHON" -m venv "$VENV_DIR"
 fi
+
+for script in qwen3-asr-ov-server vinput-qwen3asr-provider; do
+  sed -i "1s|^#!.*|#!$VENV_DIR/bin/python|" "$BIN_DIR/$script"
+done
+
+echo "Runtime Python: $VENV_DIR/bin/python"
 
 echo "Installing OpenVINO dependencies"
 "$VENV_DIR/bin/pip" install -q -U pip

@@ -109,12 +109,17 @@ The service runs the virtual environment interpreter directly:
 ~/.local/share/qwen3-asr-ov/venv/bin/python
 ```
 
-If the venv is broken, recreate it:
+That venv is based on the project-local interpreter under
+`~/.local/share/qwen3-asr-ov/python`, not on the system Python. If it is broken
+or you want to rebuild it after changing `PYTHON_VERSION`:
 
 ```bash
 rm -rf ~/.local/share/qwen3-asr-ov/venv
 ./install.sh --device npu
 ```
+
+Use `PYTHON_DIR=/path/to/python-root` to keep the standalone Python elsewhere,
+or `PYTHON=/path/to/python3` to use an existing interpreter instead.
 
 ## `Missed bounds for input with dynamic dims`
 
