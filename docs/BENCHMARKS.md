@@ -28,8 +28,8 @@ The server was run with `--selftest` on the same WAV and the reported decode
 time / RTF were recorded:
 
 ```bash
-qwen3-asr-ov-server --device GPU --selftest short.wav
-qwen3-asr-ov-server --device NPU --selftest short.wav
+./scripts/benchmark.sh short.wav GPU
+./scripts/benchmark.sh short.wav NPU
 ```
 
 | Audio | GPU decode | GPU RTF | NPU decode | NPU RTF |

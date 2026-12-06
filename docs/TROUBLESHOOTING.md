@@ -14,7 +14,8 @@ The provider must be listed as `qwen3-asr-ov.streaming` and be active.
 ## OpenVINO does not see the NPU
 
 ```bash
-python -c "import openvino as ov; print(ov.Core().available_devices)"
+~/.local/share/qwen3-asr-ov/venv/bin/python -c \
+  "import openvino as ov; print(ov.Core().available_devices)"
 ```
 
 Expected: `['CPU', 'GPU', 'NPU']`.

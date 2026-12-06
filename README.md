@@ -45,7 +45,9 @@ Log out and back in after adding the group. Check that the device is visible:
 
 ```bash
 ls -l /dev/accel/accel0
-python -c "import openvino as ov; print(ov.Core().available_devices)"
+# after running install.sh:
+~/.local/share/qwen3-asr-ov/venv/bin/python -c \
+  "import openvino as ov; print(ov.Core().available_devices)"
 ```
 
 `available_devices` should contain `NPU`.
