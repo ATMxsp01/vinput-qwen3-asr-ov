@@ -16,6 +16,14 @@ ENV_FILE="$HOME/.config/qwen3-asr-ov.env"
 DEVICE="GPU"
 ACTIVATE=0
 DOWNLOAD=0
+VINPUT_STOPPED=0
+
+restart_vinput_on_exit() {
+  if [[ "$VINPUT_STOPPED" == 1 ]]; then
+    systemctl --user start vinput-daemon.service >/dev/null 2>&1 || true
+  fi
+}
+trap restart_vinput_on_exit EXIT
 
 usage() {
   cat <<'EOF'
@@ -112,9 +120,8 @@ else
 fi
 
 if [[ -f "$VINPUT_CONFIG" ]]; then
-  VINPUT_WAS_ACTIVE=0
   if systemctl --user is-active --quiet vinput-daemon.service; then
-    VINPUT_WAS_ACTIVE=1
+    VINPUT_STOPPED=1
     systemctl --user stop vinput-daemon.service
   fi
 
@@ -161,8 +168,9 @@ with os.fdopen(fd, "w", encoding="utf-8") as handle:
 os.replace(temporary, path)
 PY
 
-  if [[ "$VINPUT_WAS_ACTIVE" == 1 ]]; then
+  if [[ "$VINPUT_STOPPED" == 1 ]]; then
     systemctl --user start vinput-daemon.service
+    VINPUT_STOPPED=0
   fi
 else
   echo "vinput config not found at $VINPUT_CONFIG; skipping provider registration."
