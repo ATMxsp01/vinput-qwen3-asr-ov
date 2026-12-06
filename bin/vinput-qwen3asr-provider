@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Thin fcitx5-vinput streaming provider that talks to qwen3-asr-ov-server.
+
+vinput spawns this script once per push-to-talk session; the actual model lives
+in the long-running server process, so startup here is just a socket connect.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import socket
+import sys
+import threading
+import time
+
+CONNECT_TIMEOUT_SECONDS = 8.0
+CLOSED_TIMEOUT_SECONDS = 60.0
+
+
+def socket_path() -> str:
+    explicit = os.environ.get("QASR_SOCKET")
+    if explicit:
+        return explicit
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    return os.path.join(runtime_dir, f"qwen3-asr-ov-{os.getuid()}.sock")
+
+
+def connect(path: str) -> socket.socket:
+    deadline = time.monotonic() + CONNECT_TIMEOUT_SECONDS
+    last_error: OSError | None = None
+    while time.monotonic() < deadline:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(path)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+            time.sleep(0.2)
+    raise SystemExit(f"qwen3-asr-ov server is not reachable at {path}: {last_error}")
+
+
+def main() -> int:
+    sock = connect(socket_path())
+    stop = threading.Event()
+
+    def reader() -> None:
+        buf = b""
+        while not stop.is_set():
+            try:
+                data = sock.recv(65536)
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+                sys.stdout.buffer.write(line + b"\n")
+                sys.stdout.buffer.flush()
+                try:
+                    kind = json.loads(line).get("type")
+                except (json.JSONDecodeError, AttributeError):
+                    kind = None
+                if kind == "closed":
+                    stop.set()
+                    return
+        stop.set()
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+
+    try:
+        while not stop.is_set():
+            ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+            if not ready:
+                continue
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            try:
+                sock.sendall(line)
+            except OSError:
+                stop.set()
+                break
+    finally:
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        thread.join(timeout=CLOSED_TIMEOUT_SECONDS)
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

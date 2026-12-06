@@ -1,0 +1,9 @@
+{
+  "id": "qwen3-asr-ov.streaming",
+  "type": "command",
+  "command": "/home/you/.local/bin/vinput-qwen3asr-provider",
+  "env": {
+    "QASR_SOCKET": "/run/user/1000/qwen3-asr-ov.sock"
+  },
+  "timeout_ms": 60000
+}

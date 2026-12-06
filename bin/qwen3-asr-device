@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+  npu | NPU) dev=NPU ;;
+  gpu | GPU) dev=GPU ;;
+  *)
+    echo "usage: qwen3-asr-device {npu|gpu}" >&2
+    exit 2
+    ;;
+esac
+
+env_file="$HOME/.config/qwen3-asr-ov.env"
+printf '# Qwen3-ASR device: NPU (default) or GPU (fallback)\nQASR_DEVICE=%s\n' "$dev" >"$env_file"
+systemctl --user restart qwen3-asr-ov.service
+sleep 2
+systemctl --user --no-pager status qwen3-asr-ov.service | head -8

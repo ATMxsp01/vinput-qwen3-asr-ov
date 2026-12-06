@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Qwen3-ASR OpenVINO server for fcitx5-vinput streaming provider.
+
+Loads the model once on the Intel iGPU and serves many short recognition
+sessions over a Unix stream socket.  The per-session provider script spawned by
+vinput is a thin proxy, so model load time is paid only at service start.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+import time
+import traceback
+import wave
+
+import numpy as np
+
+SAMPLE_RATE = 16000
+BYTES_PER_SECOND = SAMPLE_RATE * 2  # S16_LE mono
+MIN_PARTIAL_SECONDS = 0.6
+PARTIAL_INTERVAL_SECONDS = 0.9
+MAX_BUFFER_SECONDS = 28.0
+COMMIT_OVERLAP_SECONDS = 1.0
+
+DEFAULT_MODEL_DIR = os.path.expanduser("~/.local/share/qwen3-asr/Qwen3-ASR-1.7B-int8-ov")
+DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/qwen3-asr-ov")
+
+
+def log(message: str) -> None:
+    stamp = time.strftime("%H:%M:%S")
+    print(f"[{stamp}] {message}", file=sys.stderr, flush=True)
+
+
+def clean_text(text: str) -> str:
+    text = text.strip()
+    for tag in ("<|zh|>", "<|en|>", "<|de|>", "<|transcribe|>", "<|notimestamps|>"):
+        text = text.replace(tag, "")
+    return text.strip()
+
+
+class Recognizer:
+    def __init__(self, model_dir: str, device: str, cache_dir: str, language: str) -> None:
+        import openvino_genai as og
+
+        self.og = og
+        self.language = language
+        self.lock = threading.Lock()
+        os.makedirs(cache_dir, exist_ok=True)
+
+        started = time.monotonic()
+        log(f"loading {model_dir} on {device} (cache={cache_dir})")
+        self.pipe = og.ASRPipeline(
+            model_dir,
+            device,
+            CACHE_DIR=cache_dir,
+            PERFORMANCE_HINT="LATENCY",
+        )
+        log(f"model loaded in {time.monotonic() - started:.1f}s")
+
+        self._warmup()
+
+    def _warmup(self) -> None:
+        audio = np.zeros(SAMPLE_RATE // 2, dtype=np.float32)
+        started = time.monotonic()
+        try:
+            self._generate(audio)
+            log(f"warmup done in {time.monotonic() - started:.2f}s")
+        except Exception:
+            log("warmup failed:\n" + traceback.format_exc())
+
+    def _generate(self, audio: np.ndarray) -> str:
+        cfg = self.og.ASRGenerationConfig()
+        if self.language:
+            cfg.language = self.language
+        cfg.max_new_tokens = 512
+        result = self.pipe.generate(audio.tolist(), cfg)
+        texts = list(result.texts)
+        return clean_text(texts[0]) if texts else ""
+
+    def transcribe(self, pcm: bytes) -> str:
+        usable = len(pcm) - (len(pcm) % 2)
+        if usable <= 0:
+            return ""
+        audio = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32) / 32768.0
+        with self.lock:
+            return self._generate(audio)
+
+
+def merge_overlap(prefix: str, new_text: str) -> str:
+    """Join two transcripts, dropping a repeated character run at the seam."""
+    if not prefix:
+        return new_text
+    if not new_text:
+        return prefix
+    max_k = min(len(prefix), len(new_text), 24)
+    for k in range(max_k, 1, -1):
+        if prefix.endswith(new_text[:k]):
+            return prefix + new_text[k:]
+    return prefix + new_text
+
+
+class Session:
+    def __init__(self, conn: socket.socket, recognizer: Recognizer) -> None:
+        self.conn = conn
+        self.recognizer = recognizer
+        self.lock = threading.RLock()
+        self.cv = threading.Condition(self.lock)
+        self.pcm = bytearray()
+        self.committed = ""
+        self.last_partial = ""
+        self.last_decoded_bytes = 0
+        self.last_decode_end = 0.0
+        self.finishing = False
+        self.cancelled = False
+        self.closed = False
+        self.worker = threading.Thread(target=self._partial_loop, daemon=True)
+
+    def send(self, payload: dict) -> None:
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self.lock:
+            if self.closed:
+                return
+            try:
+                self.conn.sendall(data)
+            except OSError:
+                self.closed = True
+
+    def add_audio(self, chunk: bytes) -> None:
+        with self.cv:
+            self.pcm.extend(chunk)
+            self.cv.notify()
+
+    def _emit_partial(self, text: str) -> None:
+        text = text.strip()
+        if not text or text == self.last_partial:
+            return
+        self.last_partial = text
+        self.send({"type": "partial", "text": text})
+
+    def _partial_loop(self) -> None:
+        while True:
+            with self.cv:
+                while True:
+                    if self.cancelled or self.finishing:
+                        return
+                    enough_audio = len(self.pcm) >= int(MIN_PARTIAL_SECONDS * BYTES_PER_SECOND)
+                    fresh_audio = len(self.pcm) > self.last_decoded_bytes
+                    interval_ok = (
+                        time.monotonic() - self.last_decode_end >= PARTIAL_INTERVAL_SECONDS
+                    )
+                    if enough_audio and fresh_audio and interval_ok:
+                        break
+                    self.cv.wait(0.1)
+                snapshot = bytes(self.pcm)
+                committed = self.committed
+                self.last_decoded_bytes = len(snapshot)
+
+            if len(snapshot) > int(MAX_BUFFER_SECONDS * BYTES_PER_SECOND):
+                # Retire most of an over-long buffer: the model input is capped
+                # at 30 s, and keeping the whole buffer would also make every
+                # partial decode progressively more expensive.
+                keep = int(COMMIT_OVERLAP_SECONDS * BYTES_PER_SECOND)
+                cut = len(snapshot) - keep
+                cut -= cut % 2
+                try:
+                    text = self.recognizer.transcribe(snapshot[:cut])
+                except Exception:
+                    log("prefix decode failed:\n" + traceback.format_exc())
+                    text = ""
+                with self.cv:
+                    self.last_decode_end = time.monotonic()
+                    if self.cancelled or self.finishing:
+                        return
+                    self.committed = merge_overlap(committed, text)
+                    del self.pcm[:cut]
+                    self.last_decoded_bytes = 0
+                    self._emit_partial(self.committed)
+                continue
+
+            try:
+                text = self.recognizer.transcribe(snapshot)
+            except Exception:
+                log("partial decode failed:\n" + traceback.format_exc())
+                text = ""
+
+            with self.cv:
+                self.last_decode_end = time.monotonic()
+                if self.cancelled or self.finishing:
+                    return
+                self._emit_partial(committed + text)
+
+    def finish(self) -> str:
+        with self.cv:
+            self.finishing = True
+            self.cv.notify_all()
+        if self.worker.is_alive():
+            self.worker.join()
+        with self.cv:
+            snapshot = bytes(self.pcm)
+            committed = self.committed
+        started = time.monotonic()
+        text = self.recognizer.transcribe(snapshot)
+        log(
+            f"final decode: {len(snapshot) / BYTES_PER_SECOND:.2f}s audio in "
+            f"{time.monotonic() - started:.2f}s"
+        )
+        return (committed + text).strip()
+
+    def cancel(self) -> None:
+        with self.cv:
+            self.cancelled = True
+            self.cv.notify_all()
+        if self.worker.is_alive():
+            self.worker.join(timeout=5)
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        recognizer: Recognizer = self.server.recognizer  # type: ignore[attr-defined]
+        session = Session(self.request, recognizer)
+        session.send({"type": "session_started", "session_id": str(id(session))})
+        session.worker.start()
+
+        buf = b""
+        try:
+            while True:
+                data = self.request.recv(65536)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if self._handle_line(session, line):
+                        return
+        except OSError:
+            pass
+        finally:
+            session.cancel()
+
+    def _handle_line(self, session: Session, line: bytes) -> bool:
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            log(f"bad json from provider: {line[:120]!r}")
+            return False
+
+        kind = msg.get("type")
+        if kind == "audio":
+            payload = msg.get("audio_base64") or ""
+            try:
+                chunk = base64.b64decode(payload, validate=True)
+            except Exception:
+                log("bad base64 audio chunk")
+                return False
+            if chunk:
+                session.add_audio(chunk)
+            return False
+
+        if kind == "finish":
+            text = session.finish()
+            if text:
+                session.send({"type": "final", "text": text})
+            session.send({"type": "closed"})
+            session.cancel()
+            return True
+
+        if kind == "cancel":
+            session.send({"type": "closed"})
+            session.cancel()
+            return True
+
+        return False
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, path: str, recognizer: Recognizer) -> None:
+        self.recognizer = recognizer
+        super().__init__(path, Handler)
+
+
+def run_selftest(args: argparse.Namespace) -> int:
+    recognizer = Recognizer(args.model, args.device, args.cache, args.language)
+    with wave.open(args.selftest, "rb") as wav:
+        if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+            log("selftest wav must be mono S16_LE")
+            return 2
+        rate = wav.getframerate()
+        frames = wav.readframes(wav.getnframes())
+    if rate != SAMPLE_RATE:
+        log(f"selftest wav must be {SAMPLE_RATE} Hz, got {rate}")
+        return 2
+    started = time.monotonic()
+    text = recognizer.transcribe(frames)
+    elapsed = time.monotonic() - started
+    duration = len(frames) / BYTES_PER_SECOND
+    print(text)
+    log(f"audio {duration:.2f}s, decode {elapsed:.2f}s, rtf {elapsed / duration:.3f}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default=os.environ.get("QASR_MODEL_DIR", DEFAULT_MODEL_DIR))
+    parser.add_argument("--device", default=os.environ.get("QASR_DEVICE", "GPU"))
+    parser.add_argument("--cache", default=os.environ.get("QASR_CACHE_DIR", DEFAULT_CACHE_DIR))
+    parser.add_argument("--language", default=os.environ.get("QASR_LANGUAGE", ""))
+    parser.add_argument("--socket", default=os.environ.get("QASR_SOCKET", ""))
+    parser.add_argument("--selftest", metavar="WAV", default="")
+    args = parser.parse_args()
+
+    if args.selftest:
+        return run_selftest(args)
+
+    socket_path = args.socket
+    if not socket_path:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/tmp")
+        socket_path = os.path.join(runtime_dir, f"qwen3-asr-ov-{os.getuid()}.sock")
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+
+    recognizer = Recognizer(args.model, args.device, args.cache, args.language)
+    server = Server(socket_path, recognizer)
+    os.chmod(socket_path, 0o600)
+    log(f"listening on {socket_path}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        try:
+            os.unlink(socket_path)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

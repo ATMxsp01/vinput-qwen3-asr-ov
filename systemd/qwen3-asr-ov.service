@@ -1,0 +1,17 @@
+[Unit]
+Description=Qwen3-ASR OpenVINO streaming server for fcitx5-vinput
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/qwen3-asr-ov/venv/bin/python %h/.local/bin/qwen3-asr-ov-server
+Restart=on-failure
+RestartSec=5
+Environment=QASR_DEVICE=GPU
+EnvironmentFile=-%h/.config/qwen3-asr-ov.env
+Environment=QASR_MODEL_DIR=%h/.local/share/qwen3-asr/Qwen3-ASR-1.7B-int8-ov
+Environment=QASR_CACHE_DIR=%h/.cache/qwen3-asr-ov
+Environment=QASR_SOCKET=%t/qwen3-asr-ov.sock
+
+[Install]
+WantedBy=default.target
