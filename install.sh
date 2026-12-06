@@ -36,7 +36,7 @@ Options:
   -h, --help           Show this help
 
 Environment overrides:
-  BIN_DIR, UNIT_DIR, VENV_DIR, MODEL_DIR, VINPUT_CONFIG, HF_ENDPOINT
+  BIN_DIR, UNIT_DIR, VENV_DIR, MODEL_DIR, VINPUT_CONFIG, HF_ENDPOINT, PYTHON
 EOF
 }
 
@@ -44,6 +44,15 @@ die() {
   echo "error: $*" >&2
   exit 1
 }
+
+if [[ -z "${PYTHON:-}" ]]; then
+  if [[ -x /usr/bin/python3 ]]; then
+    PYTHON=/usr/bin/python3
+  else
+    PYTHON="$(command -v python3 || true)"
+  fi
+fi
+[[ -n "$PYTHON" && -x "$PYTHON" ]] || die "python3 is required"
 
 while (($# > 0)); do
   case "$1" in
@@ -75,9 +84,9 @@ case "$DEVICE" in
   *) die "--device must be gpu or npu" ;;
 esac
 
-command -v python3 >/dev/null || die "python3 is required"
-python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' ||
+"$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' ||
   die "Python 3.10 or newer is required"
+echo "Using $("$PYTHON" --version 2>&1) at $PYTHON"
 
 install -d "$BIN_DIR" "$UNIT_DIR" "$HOME/.config"
 install -m 0755 "$ROOT/bin/qwen3-asr-ov-server" "$BIN_DIR/"
@@ -93,9 +102,18 @@ else
   printf 'QASR_DEVICE=%s\n' "$DEVICE" >>"$ENV_FILE"
 fi
 
+if [[ -x "$VENV_DIR/bin/python" ]]; then
+  VENV_VERSION="$("$VENV_DIR/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  WANT_VERSION="$("$PYTHON" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  if [[ "$VENV_VERSION" != "$WANT_VERSION" ]]; then
+    echo "Recreating venv: Python $VENV_VERSION -> $WANT_VERSION"
+    rm -rf "$VENV_DIR"
+  fi
+fi
+
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   echo "Creating Python virtual environment at $VENV_DIR"
-  python3 -m venv "$VENV_DIR"
+  "$PYTHON" -m venv "$VENV_DIR"
 fi
 
 echo "Installing OpenVINO dependencies"
@@ -131,7 +149,7 @@ if [[ -f "$VINPUT_CONFIG" ]]; then
     PROVIDER_CMD="$BIN_DIR/vinput-qwen3asr-provider" \
     QASR_SOCKET="$SOCKET" \
     ACTIVATE="$ACTIVATE" \
-    python3 - <<'PY'
+    "$PYTHON" - <<'PY'
 import json
 import os
 import tempfile

@@ -68,6 +68,11 @@ Useful variants:
 HF_ENDPOINT=https://hf-mirror.com ./install.sh --device npu --download-model
 ```
 
+`install.sh` prefers `/usr/bin/python3` rather than whatever `python3` happens
+to be first in `PATH`. This avoids creating the venv with a conda or other
+interpreter whose OpenVINO wheel may not enumerate the GPU. Override it with
+`PYTHON=/path/to/python3 ./install.sh ...` if needed.
+
 What the installer does:
 
 1. Installs the helper scripts into `~/.local/bin`.

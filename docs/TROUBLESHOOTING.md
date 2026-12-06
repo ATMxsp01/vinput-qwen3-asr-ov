@@ -51,6 +51,15 @@ ls -l /dev/dri/renderD128
 Install the two packages with `pacman -S intel-compute-runtime level-zero-loader`
 and restart the service.
 
+If `python3` in your shell is a conda or other non-system interpreter, the venv
+may have been created with it. The installer now prefers `/usr/bin/python3`;
+recreate the venv and retry:
+
+```bash
+rm -rf ~/.local/share/qwen3-asr-ov/venv
+PYTHON=/usr/bin/python3 ./install.sh --device gpu --activate
+```
+
 ## Service starts but the provider gets no text
 
 1. Check that the service is listening:
